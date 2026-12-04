@@ -29,18 +29,46 @@ meta-horizon-developer --app-id <APP_ID> --snapshot-dir data/raw/meta-store \
 meta-horizon-developer --app-id <APP_ID> --snapshot-dir data/raw/meta-store status
 ```
 
+Common CLI options can appear before or after the command.
 CLI arguments can also be supplied through environment variables.
 
 | Environment variable | Corresponding argument | Needed for |
 |---|---|---|
 | `META_HORIZON_APP_ID` | `--app-id` | everything |
 | `META_HORIZON_OUTPUT_DIR` | `--snapshot-dir` | everything |
-| `META_HORIZON_PROFILE_DIR` | `--profile-dir` | `auth` / `collect` / `capture-csv` |
+| `META_HORIZON_PROFILE_DIR` | `--profile-dir` | `auth` / local `collect` / `capture-csv` |
+| `META_HORIZON_BROWSER_COMPANY` | `--browser-company` | toolkit `collect` / `status` |
 | `META_HORIZON_CSV_DIR` | `--csv-dir` | `capture-csv` (defaults next to the profile) |
 | `META_HORIZON_LOOKBACK_DAYS` | `--lookback-days` (default: 120) | `collect` |
 | `PLAYWRIGHT_CHROMIUM_EXECUTABLE` | Chromium executable | browser operations |
 
 Reading a snapshot never needs a profile: `status` and `read` resolve without one.
+
+### Toolkit common browser
+
+Use an authenticated host-agent-toolkit-browser profile through mcp-gateway:
+
+```bash
+meta-horizon-developer --app-id <APP_ID> --snapshot-dir /absolute/snapshots \
+  --browser-company <BROWSER_COMPANY> collect --incremental
+```
+
+`META_HORIZON_BROWSER_COMPANY` also selects this path. Collection needs no local
+`--profile-dir` when a browser company is set. `status` reports the selected company.
+The collector opens a new tab and closes that tab on success or failure.
+A redirect outside `developers.meta.com` raises `AuthenticationRequiredError`;
+authenticate manually in the selected host browser and retry.
+
+Set `MCP_GATEWAY_URL` to the Streamable HTTP endpoint. Optionally set
+`MCP_GATEWAY_AUTHORIZATION` and `MCP_GATEWAY_AUTH_HEADER` (default `Authorization`).
+Without `MCP_GATEWAY_URL`, connection settings come from `[mcp_servers.mcp-gateway]`
+(`url` and `http_headers`) in `MCP_GATEWAY_CONFIG` or `~/.codex/config.toml`.
+Environment authorization overrides the corresponding configured header.
+HTTP proxy environment variables are inherited by the gateway client.
+Keep gateway credentials outside source files and snapshots.
+
+The MCP collect tool accepts `browser_company` and `incremental` with the same behavior.
+Existing `auth`, `capture-csv`, and `migrate-profile` commands retain the local Playwright path.
 
 ### Scheduled collection and recovery
 
@@ -113,7 +141,7 @@ Only four tools are exposed:
 | Tool | Arguments | Returns |
 |---|---|---|
 | `meta_horizon_developer_status` | `app_id`, `snapshot_dir` | latest snapshot health |
-| `meta_horizon_developer_collect` | `app_id`, `snapshot_dir`, `profile_dir`, `lookback_days?` | runs a collection |
+| `meta_horizon_developer_collect` | `app_id`, `snapshot_dir`, `profile_dir?`, `browser_company?`, `lookback_days?`, `incremental?` | runs a collection |
 | `meta_horizon_developer_latest_snapshot` | `app_id`, `snapshot_dir` | snapshot metadata (not its payload) |
 | `meta_horizon_developer_read_operation` | `operation_name`, `app_id`, `snapshot_dir` | one allowed Query |
 
@@ -128,6 +156,7 @@ human interaction.
 
 - **One process per profile.** `auth` / `collect` / `capture-csv` take an exclusive lock and
   fail immediately with `ProfileBusyError` if it cannot be acquired.
+- **Toolkit collection lock.** Common browser collection takes a 0600 lock inside the snapshot directory, without opening a local profile.
 - **One application per directory.** Never write snapshots for a different `app_id` into
   a directory that already contains snapshots (`AppIdMismatchError`).
 - **Always pass `--password-store=basic`.** Without a keyring, Chromium may select another

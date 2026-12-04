@@ -76,6 +76,7 @@ def test_optional_graphql_errors_do_not_fail_incremental_analytics():
 
 def test_plan_uses_successful_requested_dates_not_last_nonempty_date(tmp_path):
     settings = SimpleNamespace(
+        browser_company=None,
         output_dir=tmp_path,
         app_id="123",
         lookback_days=3,
@@ -111,6 +112,7 @@ def test_same_day_reuses_file_without_starting_browser(tmp_path, monkeypatch):
     path = tmp_path / "meta-store-2026-10-01T00-00-00Z.json"
     path.write_text(json.dumps(prior))
     settings = SimpleNamespace(
+        browser_company=None,
         output_dir=tmp_path,
         app_id="123",
         lookback_days=3,
