@@ -21,10 +21,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from playwright.async_api import BrowserContext, Request, async_playwright
+
+if TYPE_CHECKING:
+    from .browser_gateway import BrowserGateway
 
 GRAPHQL_URL = "https://developers.meta.com/api/graphql/"
 BASE_URL = "https://developers.meta.com/horizon/manage/applications/{app_id}/"
@@ -39,6 +42,10 @@ _DASHBOARD_PATH = Path(__file__).with_name("dashboard.json")
 
 class MetaHorizonError(RuntimeError):
     """Base class for collector failures that callers are expected to handle."""
+
+
+class AuthenticationRequiredError(MetaHorizonError):
+    """The shared browser needs an authenticated Dashboard session."""
 
 
 class ProfileBusyError(MetaHorizonError):
@@ -121,6 +128,7 @@ class Settings:
     profile_dir: Path | None
     output_dir: Path
     csv_dir: Path | None
+    browser_company: str | None = None
     executable_path: str | None = None
     # Dashboard lookback period. The default (28 days) is too short for the analytics
     # collection window of 120 days, leaving only a few periods in the store.
@@ -152,6 +160,7 @@ def load_settings(
     dashboard_path: Path | str | None = None,
     lookback_days: int | None = None,
     executable_path: str | None = None,
+    browser_company: str | None = None,
 ) -> Settings:
     """Resolve the target application and locations from arguments and environment.
 
@@ -211,6 +220,7 @@ def load_settings(
         csv_dir=csv,
         executable_path=executable_path or os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"),
         lookback_days=lookback,
+        browser_company=browser_company or os.environ.get("META_HORIZON_BROWSER_COMPANY"),
     )
 
 
@@ -562,7 +572,27 @@ def _graphql_payload(text: str) -> dict[str, Any]:
     return result
 
 
-async def collect(settings: Settings | None = None, *, incremental: bool = False) -> Path:
+async def collect(
+    settings: Settings | None = None, *, incremental: bool = False,
+    gateway: BrowserGateway | None = None,
+) -> Path:
+    settings = settings or load_settings()
+    if not settings.browser_company:
+        return await _collect(settings, incremental=incremental)
+    settings.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = settings.output_dir / ".collect.lock"
+    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600), "w") as lock:
+        os.fchmod(lock.fileno(), 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ProfileBusyError("snapshot collection is already running") from None
+        return await _collect(settings, incremental=incremental, gateway=gateway)
+
+
+async def _collect(
+    settings: Settings, *, incremental: bool = False, gateway: BrowserGateway | None = None,
+) -> Path:
     """Collect successful allow-listed GraphQL Query responses into one snapshot."""
     settings = settings or load_settings()
     settings.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -591,32 +621,35 @@ async def collect(settings: Settings | None = None, *, incremental: bool = False
         if meta["name"] not in settings.operations:
             return
         payload = _graphql_payload(await response.text())
-        if meta["name"] == _SIDENAV_HEADER_QUERY:
+        ingest(meta["name"], meta["doc_id"], payload)
+
+    def ingest(name: str, doc_id: str, payload: dict[str, Any]) -> None:
+        if name == _SIDENAV_HEADER_QUERY:
             # This diagnostic may contain organization, membership and application
             # details. Persist only permission flags after confirming the target app.
-            captured[meta["name"]] = {
-                "name": meta["name"],
-                "doc_id": meta["doc_id"],
+            captured[name] = {
+                "name": name,
+                "doc_id": doc_id,
                 "data": {"permissions": _sidenav_permissions(payload, settings.app_id)},
                 "errors": None,
             }
             return
-        scroll = scroll_by_operation.get(meta["name"])
+        scroll = scroll_by_operation.get(name)
         if scroll is not None:
             # One scrolled table arrives as many responses; accumulate instead of
             # overwriting, or only the last page would survive.
-            _absorb(scrolled, scroll, payload, meta["doc_id"])
+            _absorb(scrolled, scroll, payload, doc_id)
             return
         data = redact(payload.get("data"))
-        if meta["name"] == "OCDevManageApplicationAnalyticsRootQuery":
+        if name == "OCDevManageApplicationAnalyticsRootQuery":
             app = (payload.get("data") or {}).get("fetch__Application") or {}
             data = {"fetch__Application": {key: app.get(key) for key in (
                 "can_download_analytics_data", "meets_min_user_threshold",
                 "is_2d_app_for_analytics", "app_mode",
             )}}
-        captured[meta["name"]] = {
-            "name": meta["name"],
-            "doc_id": meta["doc_id"],
+        captured[name] = {
+            "name": name,
+            "doc_id": doc_id,
             "data": data,
             "errors": redact(payload.get("errors")),
         }
@@ -626,52 +659,64 @@ async def collect(settings: Settings | None = None, *, incremental: bool = False
         tasks.add(task)
         # Keep completed tasks until _settle retrieves their exceptions.
 
-    with profile_lock(settings):
-        playwright, context = await _context(settings, headless=True)
-        context.on("response", on_response)
-        try:
-            page = await context.new_page()
-            today = datetime.now(UTC).date()
-            for index, relative in enumerate(settings.pages):
-                await page.goto(
-                    page_url(request_settings, relative, today=today),
-                    wait_until="domcontentloaded",
-                    timeout=60_000,
-                )
-                await page.wait_for_timeout(10_000)
-                await _settle(tasks)
-                if index == 0:
-                    diagnostic = captured.get(_SIDENAV_HEADER_QUERY)
-                    permissions = (
-                        diagnostic.get("data", {}).get("permissions", {}) if diagnostic else {}
+    def check_permissions() -> None:
+        diagnostic = captured.get(_SIDENAV_HEADER_QUERY)
+        permissions = (
+            diagnostic.get("data", {}).get("permissions", {}) if diagnostic else {}
+        )
+        blocked = {
+            name: tuple(
+                permission
+                for permission in required_permissions
+                if permissions.get(permission) is False
+            )
+            for name, required_permissions in settings.operation_permissions.items()
+            if name in settings.required_operations
+        }
+        blocked = {name: values for name, values in blocked.items() if values}
+        if blocked:
+            raise CollectionPermissionError(blocked)
+
+    if settings.browser_company:
+        from .browser_gateway import connect, observe
+
+        if gateway is not None:
+            await observe(gateway, request_settings, ingest, check_permissions, scrolled)
+        else:
+            async with connect(settings.browser_company) as connected:
+                await observe(connected, request_settings, ingest, check_permissions, scrolled)
+    else:
+        with profile_lock(settings):
+            playwright, context = await _context(settings, headless=True)
+            context.on("response", on_response)
+            try:
+                page = await context.new_page()
+                today = datetime.now(UTC).date()
+                for index, relative in enumerate(settings.pages):
+                    await page.goto(
+                        page_url(request_settings, relative, today=today),
+                        wait_until="domcontentloaded",
+                        timeout=60_000,
                     )
-                    blocked = {
-                        name: tuple(
-                            permission
-                            for permission in required_permissions
-                            if permissions.get(permission) is False
-                        )
-                        for name, required_permissions in settings.operation_permissions.items()
-                        if name in settings.required_operations
-                    }
-                    blocked = {name: values for name, values in blocked.items() if values}
-                    if blocked:
-                        raise CollectionPermissionError(blocked)
-            # Scrolled pages hold no period parameter, so they are opened without the
-            # analytics window and are read by scrolling to the end of the table.
-            for scroll in settings.scroll_pages:
-                await page.goto(
-                    f"{BASE_URL.format(app_id=settings.app_id)}{scroll.path}",
-                    wait_until="domcontentloaded",
-                    timeout=60_000,
-                )
-                await page.wait_for_timeout(10_000)
+                    await page.wait_for_timeout(10_000)
+                    await _settle(tasks)
+                    if index == 0:
+                        check_permissions()
+                # Scrolled pages hold no period parameter, so they are opened without the
+                # analytics window and are read by scrolling to the end of the table.
+                for scroll in settings.scroll_pages:
+                    await page.goto(
+                        f"{BASE_URL.format(app_id=settings.app_id)}{scroll.path}",
+                        wait_until="domcontentloaded",
+                        timeout=60_000,
+                    )
+                    await page.wait_for_timeout(10_000)
+                    await _settle(tasks)
+                    await _drain(page, scroll, scrolled, tasks)
                 await _settle(tasks)
-                await _drain(page, scroll, scrolled, tasks)
-            await _settle(tasks)
-        finally:
-            await context.close()
-            await playwright.stop()
+            finally:
+                await context.close()
+                await playwright.stop()
 
     for name, entry in scrolled.items():
         rows = sorted(entry["rows"].values(), key=lambda row: row.get("date") or 0, reverse=True)
@@ -817,6 +862,7 @@ def status(settings: Settings | None = None) -> dict[str, Any]:
     payload = json.loads(latest.read_text(encoding="utf-8")) if latest else None
     return {
         "app_id": settings.app_id,
+        "browser_company": settings.browser_company,
         "scrolled_row_counts": scrolled_row_counts(payload),
         "authenticated_profile_present": bool(
             settings.profile_dir and settings.profile_dir.exists()

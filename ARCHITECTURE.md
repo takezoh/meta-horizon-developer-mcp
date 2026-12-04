@@ -3,8 +3,9 @@
 ## System boundary
 
 `meta-horizon-developer-mcp` is a local collector for the Meta Horizon developer Dashboard.
-It uses an authenticated Chromium profile and Playwright to observe Dashboard traffic, then
-stores a redacted, immutable snapshot for later reads.
+It uses either an authenticated local Chromium profile through Playwright or the toolkit
+common browser through mcp-gateway to observe Dashboard traffic. Both paths store the same
+redacted, immutable snapshots.
 
 The package has no service-side API client. The Dashboard remains responsible for login,
 request construction, and persisted GraphQL operation selection.
@@ -20,6 +21,7 @@ src/meta_horizon_developer/
   cli.py                             auth / collect / capture-csv / read / status
   mcp_server.py                      four read-only MCP tools
   core.py                            settings, browser, capture, redaction, snapshots
+  browser_gateway.py                 Streamable HTTP transport and toolkit observation
   dashboard.json                     pages, scrolled pages, allowed and required Queries
 ```
 
@@ -35,7 +37,7 @@ cookies.
 1. `load_settings()` resolves `app_id`, snapshot, profile, CSV, and lookback values from
    explicit arguments or environment variables, and validates `dashboard.json`. `app_id`
    and the snapshot directory are always required; the profile is required only by the
-   browser entry points, so reads resolve without one.
+   local browser entry points, so reads and toolkit collection resolve without one.
 2. `profile_lock()` creates a 0600 lock beside the profile and rejects concurrent use.
 3. Playwright opens the persistent profile with `--password-store=basic` and the optional
    proxy settings.
@@ -59,6 +61,32 @@ cookies.
 
 `auth` and `capture-csv` use the same profile lock but are intentionally CLI-only because
 they require a human browser session or a download interaction.
+
+## Toolkit browser collection
+
+`browser_company` selects the common browser transport. `browser_gateway.py` resolves
+connection settings from environment or Codex TOML and initializes an MCP session over
+Streamable HTTP. Its httpx client inherits proxy settings. Gateway credentials stay in
+transport configuration and never enter snapshots or tool results; transport errors use
+fixed messages without their original exception text.
+
+Collection locks `.collect.lock` (0600) inside the snapshot directory before checking the
+app-id guard, incremental plan, and writing output. No local profile is required. The
+collector creates one tab, retains its index, and closes only that tab in `finally`.
+Navigation outside `developers.meta.com` stops collection without returning the redirect URL.
+
+For each of the eight analytics pages, collection waits 10 seconds and reads successful
+POST GraphQL request indices. It reads form bodies to identify allow-listed operations,
+then reads only those response bodies. It shares GraphQL merging, permission diagnostics,
+root filtering, redaction, review accumulation, completeness checks, and incremental
+assembly with the local path. Reviews scroll through the same container/window script;
+seen request indices prevent duplicate absorption. Two quiet rounds, no next page, or the
+round limit stop scrolling. A remaining next page sets `truncated`.
+
+The adapter uses tab, navigation, network observation, and scrolling tools only. It never
+uses `browser_run_code_unsafe` or constructs/replays GraphQL requests. The common browser
+profile remains shared with its host users; the snapshot lock prevents concurrent writers
+to this directory, not other host activity in that profile.
 
 ## Trust boundaries
 

@@ -40,6 +40,7 @@ def _dump(payload: Any) -> None:
 def _settings(args: argparse.Namespace) -> core.Settings:
     return core.load_settings(
         app_id=args.app_id,
+        browser_company=args.browser_company,
         snapshot_dir=args.snapshot_dir,
         profile_dir=args.profile_dir,
         csv_dir=args.csv_dir,
@@ -58,6 +59,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--profile-dir", help="Dedicated Chromium profile directory containing cookies"
     )
+    parser.add_argument("--browser-company", help="Toolkit browser company identifier")
     parser.add_argument("--csv-dir", help="Directory for capture-csv output")
     parser.add_argument(
         "--lookback-days", type=int, help="Dashboard lookback period (default: 120)"
