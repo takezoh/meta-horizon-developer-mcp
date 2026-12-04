@@ -331,3 +331,16 @@ def test_incremental_requests_only_new_window(tmp_path, monkeypatch):
     assert all(f"start={new_start}" in url for url in urls[:8])
     assert "?" not in urls[8]
     assert assembled[0]["new_start"] == new_start
+
+
+def test_cli_settings_after_subcommand(tmp_path, monkeypatch):
+    seen = []
+
+    async def collect(s, *, incremental=False):
+        seen.append((s.app_id, s.browser_company, s.lookback_days, incremental))
+        return tmp_path / "snapshot.json"
+
+    monkeypatch.setattr(core, "collect", collect)
+    assert cli.main(["collect", "--app-id", "123", "--snapshot-dir", str(tmp_path),
+                     "--browser-company", "thirdverse", "--lookback-days", "1"]) == 0
+    assert seen == [("123", "thirdverse", 1, False)]

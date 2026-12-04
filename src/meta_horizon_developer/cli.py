@@ -48,22 +48,32 @@ def _settings(args: argparse.Namespace) -> core.Settings:
     )
 
 
+def _add_settings_arguments(parser: argparse.ArgumentParser, *, default=None) -> None:
+    parser.add_argument(
+        "--app-id", default=default, help="Target application ID (default: META_HORIZON_APP_ID)"
+    )
+    parser.add_argument("--snapshot-dir", default=default, help="Directory for immutable snapshots")
+    parser.add_argument(
+        "--profile-dir", default=default,
+        help="Dedicated Chromium profile directory containing cookies"
+    )
+    parser.add_argument(
+        "--browser-company", default=default, help="Toolkit browser company identifier"
+    )
+    parser.add_argument("--csv-dir", default=default, help="Directory for capture-csv output")
+    parser.add_argument(
+        "--lookback-days", default=default, type=int,
+        help="Dashboard lookback period (default: 120)"
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="meta-horizon-developer",
         description=USAGE,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--app-id", help="Target application ID (default: META_HORIZON_APP_ID)")
-    parser.add_argument("--snapshot-dir", help="Directory for immutable snapshots")
-    parser.add_argument(
-        "--profile-dir", help="Dedicated Chromium profile directory containing cookies"
-    )
-    parser.add_argument("--browser-company", help="Toolkit browser company identifier")
-    parser.add_argument("--csv-dir", help="Directory for capture-csv output")
-    parser.add_argument(
-        "--lookback-days", type=int, help="Dashboard lookback period (default: 120)"
-    )
+    _add_settings_arguments(parser)
     sub = parser.add_subparsers(dest="action")
     sub.add_parser("status", help="Show auth status and latest snapshot health")
     sub.add_parser("auth", help="Open the dedicated browser for manual login")
@@ -75,6 +85,8 @@ def build_parser() -> argparse.ArgumentParser:
     read.add_argument("operation")
     migrate = sub.add_parser("migrate-profile", help="Move an existing dedicated profile")
     migrate.add_argument("--source", required=True)
+    for command in sub.choices.values():
+        _add_settings_arguments(command, default=argparse.SUPPRESS)
     return parser
 
 

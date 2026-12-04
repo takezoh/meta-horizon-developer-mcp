@@ -29,6 +29,7 @@ meta-horizon-developer --app-id <APP_ID> --snapshot-dir data/raw/meta-store \
 meta-horizon-developer --app-id <APP_ID> --snapshot-dir data/raw/meta-store status
 ```
 
+Common CLI options can appear before or after the command.
 CLI arguments can also be supplied through environment variables.
 
 | Environment variable | Corresponding argument | Needed for |
