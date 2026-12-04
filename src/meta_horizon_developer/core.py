@@ -729,7 +729,7 @@ async def _collect(
             # a silently short list would read as "these are all the reviews".
             "data": {
                 "rows": rows,
-                "truncated": entry["has_next_page"],
+                "truncated": entry["has_next_page"] or entry.get("failed", False),
                 "response_count": entry["responses"],
             },
             "errors": None,

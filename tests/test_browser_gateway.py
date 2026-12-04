@@ -42,6 +42,8 @@ def review(row, more):
 class Gateway:
     def __init__(self, settings):
         self.settings = settings
+        self.tabs = {0: "about:blank"}
+        self.current = 0
         self.calls = []
         self.page = -1
         self.round = 0
@@ -55,11 +57,24 @@ class Gateway:
     async def call(self, name, arguments):
         self.calls.append((name, arguments))
         if name == "browser_tabs":
-            return "- 5: (current)"
+            action = arguments["action"]
+            if action == "new":
+                self.tabs[5] = "about:blank"
+                self.current = 5
+            elif action == "select":
+                self.current = arguments["index"]
+            elif action == "close":
+                del self.tabs[arguments["index"]]
+                self.current = 0
+            return "\n".join(
+                f"- {i}: " + ("(current) " if i == self.current else "") + f"[]({url})"
+                for i, url in self.tabs.items()
+            )
         if name == "browser_navigate":
             self.page += 1
             self.round = 0
-            return "- Page URL: " + (self.redirect or arguments["url"])
+            self.tabs[self.current] = self.redirect or arguments["url"]
+            return "- Page URL: " + self.tabs[self.current]
         if self.failure:
             raise core.MetaHorizonError("test failure")
         if name == "browser_evaluate":
@@ -344,3 +359,200 @@ def test_cli_settings_after_subcommand(tmp_path, monkeypatch):
     assert cli.main(["collect", "--app-id", "123", "--snapshot-dir", str(tmp_path),
                      "--browser-company", "thirdverse", "--lookback-days", "1"]) == 0
     assert seen == [("123", "thirdverse", 1, False)]
+
+
+@pytest.mark.parametrize("failure", ["json", "read", "ingest"])
+@pytest.mark.parametrize("partial", [False, True])
+def test_optional_review_failure_isolated(tmp_path, failure, partial):
+    s = settings(tmp_path)
+
+    class BrokenReview(Gateway):
+        async def call(self, name, args):
+            if (self.page >= 8 and name == "browser_network_request"
+                    and args["part"] == "response-body"
+                    and (not partial or args["index"] == 1)):
+                if failure == "read":
+                    raise core.MetaHorizonError("response unavailable")
+                if failure == "ingest":
+                    return json.dumps({"data": {"node": "invalid connection"}})
+                return "not json"
+            return await super().call(name, args)
+
+    result = json.loads(run_collect(s, BrokenReview(s)).read_text())
+    assert result["missing_required_operations"] == []
+    operations = {op["name"]: op for op in result["operations"]}
+    if partial:
+        assert operations[REVIEW]["data"]["truncated"] is True
+        assert len(operations[REVIEW]["data"]["rows"]) == 1
+    else:
+        assert REVIEW in result["missing_operations"]
+
+
+def test_malformed_required_query_still_rejected(tmp_path):
+    s = settings(tmp_path)
+    g = Gateway(s)
+    g.payloads[next(iter(s.required_operations))] = "not JSON"
+    with pytest.raises(core.IncompleteCollectionError):
+        run_collect(s, g)
+    assert not list(tmp_path.glob("meta-store-*.json"))
+
+
+@pytest.mark.parametrize("change", ["shift", "current", "gone", "ambiguous"])
+def test_owned_tab_re_resolves_without_touching_other_tabs(tmp_path, change):
+    s = settings(tmp_path)
+
+    class SharedGateway(Gateway):
+        changed = False
+
+        async def call(self, name, args):
+            if name == "browser_tabs" and args["action"] == "list" and self.page == 0:
+                if not self.changed:
+                    self.changed = True
+                    if change == "shift":
+                        self.tabs = {4: self.tabs[5]}
+                        self.current = 4
+                    elif change == "current":
+                        self.current = 0
+                    elif change == "gone":
+                        self.tabs = {0: "about:blank"}
+                        self.current = 0
+                    else:
+                        self.tabs[6] = self.tabs[5]
+            if name in {"browser_navigate", "browser_network_requests",
+                        "browser_network_request", "browser_evaluate"}:
+                assert self.current != 0
+            if name == "browser_tabs" and args["action"] == "close":
+                assert args["index"] == (4 if change == "shift" else 5)
+            return await super().call(name, args)
+
+    g = SharedGateway(s)
+    if change in {"gone", "ambiguous"}:
+        with pytest.raises(bg.BrowserTabLostError):
+            run_collect(s, g)
+        assert not any(name == "browser_tabs" and args["action"] == "close"
+                       for name, args in g.calls)
+        assert g.tabs[0] == "about:blank"
+    else:
+        run_collect(s, g)
+        assert g.calls[-1] == ("browser_tabs", {"action": "close",
+                                              "index": 4 if change == "shift" else 5})
+        if change == "current":
+            assert ("browser_tabs", {"action": "select", "index": 5}) in g.calls
+            assert g.tabs == {0: "about:blank"}
+
+
+def test_nonstandard_new_reply_recovered_from_lists(tmp_path):
+    s = settings(tmp_path)
+
+    class Nonstandard(Gateway):
+        async def call(self, name, args):
+            result = await super().call(name, args)
+            if name == "browser_tabs" and args["action"] == "new":
+                return "New tab opened."
+            return result
+
+    g = Nonstandard(s)
+    run_collect(s, g)
+    assert g.tabs == {0: "about:blank"}
+
+
+def test_ambiguous_tab_creation_leaves_existing_tabs_untouched(tmp_path):
+    s = settings(tmp_path)
+
+    class Ambiguous(Gateway):
+        async def call(self, name, args):
+            result = await super().call(name, args)
+            if name == "browser_tabs" and args["action"] == "new":
+                self.tabs[6] = "about:blank"
+                return "Opened"
+            return result
+
+    g = Ambiguous(s)
+    with pytest.raises(bg.BrowserTabLostError):
+        run_collect(s, g)
+    assert g.tabs[0] == "about:blank"
+    assert not any(name == "browser_navigate" or
+                   (name == "browser_tabs" and args["action"] == "close")
+                   for name, args in g.calls)
+
+
+@pytest.mark.parametrize("level", ["WARNING", "INFO", "DEBUG"])
+@pytest.mark.parametrize("response_kind", ["invalid_json", "invalid_protocol"])
+def test_real_sdk_logs_never_expose_transport_secrets(
+    monkeypatch, caplog, level, response_kind,
+):
+    import io
+    import logging
+
+    import httpx
+
+    marker = "PRIVATE_GATEWAY_RESPONSE_MARKER"
+    url_marker = "PRIVATE_GATEWAY_URL_MARKER"
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        if response_kind == "invalid_json":
+            return httpx.Response(200, content='{"broken": "' + marker + '"',
+                                  headers={"content-type": "application/json"})
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 0,
+                                        "result": {"private": marker}})
+
+    original_client = httpx.AsyncClient
+
+    def client(**kwargs):
+        return original_client(**kwargs, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(bg.httpx, "AsyncClient", client)
+    monkeypatch.setenv("MCP_GATEWAY_URL", f"https://gateway.test/mcp?secret={url_marker}")
+    caplog.set_level(getattr(logging, level))
+    direct_output = io.StringIO()
+    direct_handler = logging.StreamHandler(direct_output)
+    sdk_logger = logging.getLogger("mcp.client.streamable_http")
+    sdk_logger.addHandler(direct_handler)
+    previous_factory = logging.getLogRecordFactory()
+
+    async def run():
+        async with bg.connect("test"):
+            pytest.fail("malformed initialization succeeded")
+
+    try:
+        with pytest.raises((core.MetaHorizonError, TimeoutError)) as error:
+            # The SDK can leave initialization pending after invalid JSON. Bound the probe.
+            asyncio.run(asyncio.wait_for(run(), timeout=0.2))
+    finally:
+        sdk_logger.removeHandler(direct_handler)
+    assert requests  # The real SDK performed initialization over the mock HTTP transport.
+    assert any(r.name.startswith("mcp") for r in caplog.records)
+    output = caplog.text + direct_output.getvalue() + str(error.value)
+    assert marker not in output
+    assert url_marker not in output
+    assert logging.getLogRecordFactory() is previous_factory
+
+
+def test_private_logging_scope_keeps_unrelated_tasks_and_restores_factory(caplog):
+    import logging
+
+    caplog.set_level(logging.DEBUG)
+    previous_factory = logging.getLogRecordFactory()
+
+    async def run():
+        ready, done = asyncio.Event(), asyncio.Event()
+
+        async def unrelated():
+            await ready.wait()
+            logging.getLogger("httpx").info("unrelated request remains visible")
+            done.set()
+
+        task = asyncio.create_task(unrelated())
+        with bg.private_transport_logs():
+            with bg.private_transport_logs():
+                ready.set()
+                await done.wait()
+                logging.getLogger("httpcore.test").warning("SECRET")
+        await task
+
+    asyncio.run(run())
+    assert "SECRET" not in caplog.text
+    assert "unrelated request remains visible" in caplog.text
+    assert logging.getLogRecordFactory() is previous_factory

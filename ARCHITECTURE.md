@@ -68,7 +68,9 @@ they require a human browser session or a download interaction.
 connection settings from environment or Codex TOML and initializes an MCP session over
 Streamable HTTP. Its httpx client inherits proxy settings. Gateway credentials stay in
 transport configuration and never enter snapshots or tool results; transport errors use
-fixed messages without their original exception text.
+fixed messages without their original exception text. During gateway communication,
+SDK/httpx/httpcore log records replace messages and exception details before handlers
+or root propagation can expose connection URLs or malformed response bodies.
 
 Collection locks `.collect.lock` (0600) inside the snapshot directory before checking the
 app-id guard, incremental plan, and writing output. No local profile is required. The
@@ -81,12 +83,16 @@ then reads only those response bodies. It shares GraphQL merging, permission dia
 root filtering, redaction, review accumulation, completeness checks, and incremental
 assembly with the local path. Reviews scroll through the same container/window script;
 seen request indices prevent duplicate absorption. Two quiet rounds, no next page, or the
-round limit stop scrolling. A remaining next page sets `truncated`.
+round limit stop scrolling. A remaining next page sets `truncated`. Optional Query read,
+parse, or ingestion failures do not reject otherwise complete analytics. Missing optional
+Queries remain in `missing_operations`; failed partial review tables set `truncated`.
 
 The adapter uses tab, navigation, network observation, and scrolling tools only. It never
 uses `browser_run_code_unsafe` or constructs/replays GraphQL requests. The common browser
 profile remains shared with its host users; the snapshot lock prevents concurrent writers
 to this directory, not other host activity in that profile.
+The host provides no stable tab handle or lease. URL/list checks reduce mistaken operations
+but cannot make identification and the following operation atomic against host activity.
 
 ## Trust boundaries
 
