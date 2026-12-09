@@ -31,14 +31,12 @@ def _settings(
     snapshot_dir: str,
     profile_dir: str | None = None,
     lookback_days: int | None = None,
-    browser_company: str | None = None,
 ) -> core.Settings:
     return core.load_settings(
         app_id=app_id,
         snapshot_dir=snapshot_dir,
         profile_dir=profile_dir,
         lookback_days=lookback_days,
-        browser_company=browser_company,
     )
 
 
@@ -57,16 +55,15 @@ async def meta_horizon_developer_collect(
     app_id: str,
     snapshot_dir: str,
     profile_dir: str | None = None,
-    browser_company: str | None = None,
     lookback_days: int | None = None,
     incremental: bool = False,
 ) -> dict:
     """Collect allow-listed aggregate GraphQL Queries into a new snapshot.
 
-    Use browser_company for the toolkit browser, or profile_dir for local Chromium.
-    Collection locks fail immediately when another collection owns the location.
+    Use profile_dir or META_HORIZON_PROFILE_DIR for the dedicated browser.
+    Collection locks fail immediately when another process owns the location.
     """
-    settings = _settings(app_id, snapshot_dir, profile_dir, lookback_days, browser_company)
+    settings = _settings(app_id, snapshot_dir, profile_dir, lookback_days)
     path = await core.collect(settings, incremental=incremental)
     result = core.status(settings)
     result["snapshot"] = str(path)

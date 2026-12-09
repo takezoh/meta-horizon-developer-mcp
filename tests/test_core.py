@@ -15,7 +15,6 @@ APP_ID = "1234567890"
 def _isolated_env(monkeypatch):
     """Keep results independent of environment variables set by the caller."""
     for name in (
-        "META_HORIZON_BROWSER_COMPANY",
         "META_HORIZON_APP_ID",
         "META_HORIZON_OUTPUT_DIR",
         "META_HORIZON_PROFILE_DIR",
@@ -71,6 +70,7 @@ class _FakePage:
         self.context = context
 
     async def goto(self, url, **_kwargs):
+        self.url = url
         marker = f"/applications/{self.context.app_id}/"
         route = urlsplit(url).path.partition(marker)[2]
         self.context.goto_paths.append(route)
@@ -795,3 +795,14 @@ def test_graphql_stream_rejects_malformed_tail():
 def test_graphql_single_document_is_unchanged():
     payload = {"data": {"node": {"values": [1, 2]}}}
     assert core._graphql_payload(json.dumps(payload)) == payload
+
+
+def test_graphql_multipart_preserves_initial_and_deferred_fields():
+    text = (
+        '--chunk\r\nContent-Type: application/json; charset=utf-8\r\n\r\n'
+        '{"data":{"node":{"series":[1,2]}}}\r\n'
+        '--chunk\r\nContent-Type: application/json\r\n\r\n'
+        '{"incremental":[{"path":["node"],"data":{"summary":3}}]}\r\n'
+        '--chunk--\r\n'
+    )
+    assert core._graphql_payload(text)["data"] == {"node": {"series": [1, 2], "summary": 3}}
