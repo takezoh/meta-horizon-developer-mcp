@@ -603,7 +603,13 @@ async def authenticate(settings: Settings | None = None) -> None:
 
 
 def _graphql_payload(text: str) -> dict[str, Any]:
-    """Read JSON or streamed JSON documents without losing deferred chart data."""
+    """Read JSON documents and multipart responses with deferred chart data."""
+    if re.search(r"(?im)^content-type:\s*application/json", text):
+        parts = re.findall(
+            r"(?im)^content-type:\s*application/json[^\n]*\r?\n(?:[^\r\n]+\r?\n)*\r?\n"
+            r"(.*?)(?=\r?\n--|\Z)", text, re.S,
+        )
+        text = "\n".join(parts)
     decoder = json.JSONDecoder()
     documents = []
     offset = 0
@@ -680,7 +686,20 @@ async def _collect(settings: Settings, *, incremental: bool) -> Path:
         meta = _request_meta(request)
         if meta["name"] not in settings.operations:
             return
-        payload = _graphql_payload(await response.text())
+        scroll = scroll_by_operation.get(meta["name"])
+        try:
+            payload = _graphql_payload(await response.text())
+            if scroll is not None:
+                _absorb(scrolled, scroll, payload, meta["doc_id"])
+                return
+        except (Error, ValueError, KeyError, TypeError, AttributeError, IndexError):
+            if scroll is not None:
+                entry = scrolled.setdefault(
+                    scroll.operation,
+                    {"rows": {}, "doc_id": meta["doc_id"], "has_next_page": False, "responses": 0},
+                )
+                entry["failed"] = True
+            return
         if meta["name"] == _SIDENAV_HEADER_QUERY:
             # This diagnostic may contain organization, membership and application
             # details. Persist only permission flags after confirming the target app.
@@ -690,12 +709,6 @@ async def _collect(settings: Settings, *, incremental: bool) -> Path:
                 "data": {"permissions": _sidenav_permissions(payload, settings.app_id)},
                 "errors": None,
             }
-            return
-        scroll = scroll_by_operation.get(meta["name"])
-        if scroll is not None:
-            # One scrolled table arrives as many responses; accumulate instead of
-            # overwriting, or only the last page would survive.
-            _absorb(scrolled, scroll, payload, meta["doc_id"])
             return
         data = redact(payload.get("data"))
         if meta["name"] == "OCDevManageApplicationAnalyticsRootQuery":
@@ -771,7 +784,7 @@ async def _collect(settings: Settings, *, incremental: bool) -> Path:
             # a silently short list would read as "these are all the reviews".
             "data": {
                 "rows": rows,
-                "truncated": entry["has_next_page"],
+                "truncated": entry["has_next_page"] or entry.get("failed", False),
                 "response_count": entry["responses"],
             },
             "errors": None,

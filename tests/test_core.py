@@ -795,3 +795,14 @@ def test_graphql_stream_rejects_malformed_tail():
 def test_graphql_single_document_is_unchanged():
     payload = {"data": {"node": {"values": [1, 2]}}}
     assert core._graphql_payload(json.dumps(payload)) == payload
+
+
+def test_graphql_multipart_preserves_initial_and_deferred_fields():
+    text = (
+        '--chunk\r\nContent-Type: application/json; charset=utf-8\r\n\r\n'
+        '{"data":{"node":{"series":[1,2]}}}\r\n'
+        '--chunk\r\nContent-Type: application/json\r\n\r\n'
+        '{"incremental":[{"path":["node"],"data":{"summary":3}}]}\r\n'
+        '--chunk--\r\n'
+    )
+    assert core._graphql_payload(text)["data"] == {"node": {"series": [1, 2], "summary": 3}}
