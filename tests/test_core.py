@@ -15,7 +15,6 @@ APP_ID = "1234567890"
 def _isolated_env(monkeypatch):
     """Keep results independent of environment variables set by the caller."""
     for name in (
-        "META_HORIZON_BROWSER_COMPANY",
         "META_HORIZON_APP_ID",
         "META_HORIZON_OUTPUT_DIR",
         "META_HORIZON_PROFILE_DIR",
@@ -71,6 +70,7 @@ class _FakePage:
         self.context = context
 
     async def goto(self, url, **_kwargs):
+        self.url = url
         marker = f"/applications/{self.context.app_id}/"
         route = urlsplit(url).path.partition(marker)[2]
         self.context.goto_paths.append(route)

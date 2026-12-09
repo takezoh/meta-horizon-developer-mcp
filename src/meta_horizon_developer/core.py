@@ -16,18 +16,15 @@ import json
 import os
 import re
 import shutil
-from collections.abc import Generator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Generator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-from playwright.async_api import BrowserContext, Request, async_playwright
-
-if TYPE_CHECKING:
-    from .browser_gateway import BrowserGateway
+from playwright.async_api import BrowserContext, Error, Page, Request, async_playwright
 
 GRAPHQL_URL = "https://developers.meta.com/api/graphql/"
 BASE_URL = "https://developers.meta.com/horizon/manage/applications/{app_id}/"
@@ -45,7 +42,7 @@ class MetaHorizonError(RuntimeError):
 
 
 class AuthenticationRequiredError(MetaHorizonError):
-    """The shared browser needs an authenticated Dashboard session."""
+    """Meta redirected the dedicated profile to sign-in."""
 
 
 class ProfileBusyError(MetaHorizonError):
@@ -128,7 +125,6 @@ class Settings:
     profile_dir: Path | None
     output_dir: Path
     csv_dir: Path | None
-    browser_company: str | None = None
     executable_path: str | None = None
     # Dashboard lookback period. The default (28 days) is too short for the analytics
     # collection window of 120 days, leaving only a few periods in the store.
@@ -160,7 +156,6 @@ def load_settings(
     dashboard_path: Path | str | None = None,
     lookback_days: int | None = None,
     executable_path: str | None = None,
-    browser_company: str | None = None,
 ) -> Settings:
     """Resolve the target application and locations from arguments and environment.
 
@@ -220,7 +215,6 @@ def load_settings(
         csv_dir=csv,
         executable_path=executable_path or os.environ.get("PLAYWRIGHT_CHROMIUM_EXECUTABLE"),
         lookback_days=lookback,
-        browser_company=browser_company or os.environ.get("META_HORIZON_BROWSER_COMPANY"),
     )
 
 
@@ -461,14 +455,19 @@ def profile_lock(settings: Settings) -> Generator[Path]:
     """
     profile = _require_profile(settings)
     profile.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = profile.with_name(f"{settings.profile_dir.name}.lock")
+    with _exclusive_lock(profile.with_name(f"{profile.name}.lock")) as lock_path:
+        yield lock_path
+
+
+@contextmanager
+def _exclusive_lock(lock_path: Path) -> Generator[Path]:
     handle = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
     try:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             raise ProfileBusyError(
-                f"browser profile is already in use: {profile}"
+                f"collection is already using lock: {lock_path}"
             ) from exc
         try:
             yield lock_path
@@ -495,20 +494,96 @@ def assert_app_id_matches(settings: Settings) -> None:
         )
 
 
-async def _context(settings: Settings, *, headless: bool) -> tuple[Any, BrowserContext]:
+async def _context(
+    settings: Settings, *, headless: bool, debug_port: int | None = None,
+) -> tuple[Any, BrowserContext]:
     profile = _require_profile(settings)
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     playwright = await async_playwright().start()
-    context = await playwright.chromium.launch_persistent_context(
-        profile,
-        headless=headless,
-        accept_downloads=True,
-        viewport={"width": 1440, "height": 1000},
-        executable_path=settings.executable_path,
-        proxy=proxy_settings(),
-        args=list(_BROWSER_ARGS),
-    )
+    args = list(_BROWSER_ARGS)
+    if debug_port is not None:
+        args.extend((
+            "--remote-debugging-address=127.0.0.1", f"--remote-debugging-port={debug_port}",
+        ))
+    try:
+        context = await playwright.chromium.launch_persistent_context(
+            profile,
+            channel="chromium",
+            headless=headless,
+            accept_downloads=True,
+            viewport={"width": 1440, "height": 1000},
+            executable_path=settings.executable_path,
+            proxy=proxy_settings(),
+            args=args,
+        )
+    except BaseException:
+        await playwright.stop()
+        raise
     return playwright, context
+
+
+@asynccontextmanager
+async def open_browser(
+    settings: Settings, *, headless: bool = True, debug_port: int | None = None,
+) -> AsyncIterator[BrowserContext]:
+    """Open the single persistent profile shared by browser clients on this host."""
+    with profile_lock(settings):
+        try:
+            playwright, context = await _context(
+                settings, headless=headless, debug_port=debug_port,
+            )
+            try:
+                yield context
+            finally:
+                try:
+                    await context.close()
+                finally:
+                    await playwright.stop()
+        except Error:
+            raise MetaHorizonError("Chrome launch or navigation failed") from None
+
+
+def _check_meta_sign_in(url: str) -> None:
+    parts = urlsplit(url)
+    if parts.hostname in {"auth.meta.com", "www.facebook.com"} or (
+        parts.hostname == "developers.meta.com" and parts.path.startswith("/login")
+    ):
+        raise AuthenticationRequiredError("Sign in to Meta in the dedicated Chrome profile")
+
+
+async def open_analytics(page: Page, settings: Settings) -> None:
+    url = page_url(settings, settings.pages[0], today=datetime.now(UTC).date())
+    await page.goto(url, wait_until="domcontentloaded")
+
+
+async def check_authentication(settings: Settings) -> None:
+    """Verify a Dashboard Query succeeds without writing a snapshot."""
+    async with open_browser(settings) as context:
+        page = await context.new_page()
+        ready = asyncio.Event()
+
+        async def on_response(response):
+            if not response.ok or response.url != GRAPHQL_URL:
+                return
+            if _request_meta(response.request)["name"] != (
+                "OCDevManageApplicationAnalyticsRootQuery"
+            ):
+                return
+            try:
+                payload = _graphql_payload(await response.text())
+                if (payload.get("data") or {}).get("fetch__Application"):
+                    ready.set()
+            except (Error, ValueError):
+                return
+
+        page.on("response", on_response)
+        await open_analytics(page, settings)
+        for _ in range(30):
+            _check_meta_sign_in(page.url)
+            if ready.is_set():
+                return
+            await asyncio.sleep(0.5)
+        raise MetaHorizonError("Meta Analytics did not return the application Query")
 
 
 async def authenticate(settings: Settings | None = None) -> None:
@@ -572,30 +647,15 @@ def _graphql_payload(text: str) -> dict[str, Any]:
     return result
 
 
-async def collect(
-    settings: Settings | None = None, *, incremental: bool = False,
-    gateway: BrowserGateway | None = None,
-) -> Path:
-    settings = settings or load_settings()
-    if not settings.browser_company:
-        return await _collect(settings, incremental=incremental)
-    settings.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock_path = settings.output_dir / ".collect.lock"
-    with os.fdopen(os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600), "w") as lock:
-        os.fchmod(lock.fileno(), 0o600)
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise ProfileBusyError("snapshot collection is already running") from None
-        return await _collect(settings, incremental=incremental, gateway=gateway)
-
-
-async def _collect(
-    settings: Settings, *, incremental: bool = False, gateway: BrowserGateway | None = None,
-) -> Path:
+async def collect(settings: Settings | None = None, *, incremental: bool = False) -> Path:
     """Collect successful allow-listed GraphQL Query responses into one snapshot."""
     settings = settings or load_settings()
     settings.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _exclusive_lock(settings.output_dir / ".collect.lock"):
+        return await _collect(settings, incremental=incremental)
+
+
+async def _collect(settings: Settings, *, incremental: bool) -> Path:
     assert_app_id_matches(settings)
     today = datetime.now(UTC).date()
     prior = source = None
@@ -621,35 +681,32 @@ async def _collect(
         if meta["name"] not in settings.operations:
             return
         payload = _graphql_payload(await response.text())
-        ingest(meta["name"], meta["doc_id"], payload)
-
-    def ingest(name: str, doc_id: str, payload: dict[str, Any]) -> None:
-        if name == _SIDENAV_HEADER_QUERY:
+        if meta["name"] == _SIDENAV_HEADER_QUERY:
             # This diagnostic may contain organization, membership and application
             # details. Persist only permission flags after confirming the target app.
-            captured[name] = {
-                "name": name,
-                "doc_id": doc_id,
+            captured[meta["name"]] = {
+                "name": meta["name"],
+                "doc_id": meta["doc_id"],
                 "data": {"permissions": _sidenav_permissions(payload, settings.app_id)},
                 "errors": None,
             }
             return
-        scroll = scroll_by_operation.get(name)
+        scroll = scroll_by_operation.get(meta["name"])
         if scroll is not None:
             # One scrolled table arrives as many responses; accumulate instead of
             # overwriting, or only the last page would survive.
-            _absorb(scrolled, scroll, payload, doc_id)
+            _absorb(scrolled, scroll, payload, meta["doc_id"])
             return
         data = redact(payload.get("data"))
-        if name == "OCDevManageApplicationAnalyticsRootQuery":
+        if meta["name"] == "OCDevManageApplicationAnalyticsRootQuery":
             app = (payload.get("data") or {}).get("fetch__Application") or {}
             data = {"fetch__Application": {key: app.get(key) for key in (
                 "can_download_analytics_data", "meets_min_user_threshold",
                 "is_2d_app_for_analytics", "app_mode",
             )}}
-        captured[name] = {
-            "name": name,
-            "doc_id": doc_id,
+        captured[meta["name"]] = {
+            "name": meta["name"],
+            "doc_id": meta["doc_id"],
             "data": data,
             "errors": redact(payload.get("errors")),
         }
@@ -659,64 +716,49 @@ async def _collect(
         tasks.add(task)
         # Keep completed tasks until _settle retrieves their exceptions.
 
-    def check_permissions() -> None:
-        diagnostic = captured.get(_SIDENAV_HEADER_QUERY)
-        permissions = (
-            diagnostic.get("data", {}).get("permissions", {}) if diagnostic else {}
-        )
-        blocked = {
-            name: tuple(
-                permission
-                for permission in required_permissions
-                if permissions.get(permission) is False
+    async with open_browser(settings) as context:
+        context.on("response", on_response)
+        page = await context.new_page()
+        today = datetime.now(UTC).date()
+        for index, relative in enumerate(settings.pages):
+            await page.goto(
+                page_url(request_settings, relative, today=today),
+                wait_until="domcontentloaded",
+                timeout=60_000,
             )
-            for name, required_permissions in settings.operation_permissions.items()
-            if name in settings.required_operations
-        }
-        blocked = {name: values for name, values in blocked.items() if values}
-        if blocked:
-            raise CollectionPermissionError(blocked)
-
-    if settings.browser_company:
-        from .browser_gateway import connect, observe
-
-        if gateway is not None:
-            await observe(gateway, request_settings, ingest, check_permissions, scrolled)
-        else:
-            async with connect(settings.browser_company) as connected:
-                await observe(connected, request_settings, ingest, check_permissions, scrolled)
-    else:
-        with profile_lock(settings):
-            playwright, context = await _context(settings, headless=True)
-            context.on("response", on_response)
-            try:
-                page = await context.new_page()
-                today = datetime.now(UTC).date()
-                for index, relative in enumerate(settings.pages):
-                    await page.goto(
-                        page_url(request_settings, relative, today=today),
-                        wait_until="domcontentloaded",
-                        timeout=60_000,
+            await page.wait_for_timeout(10_000)
+            _check_meta_sign_in(page.url)
+            await _settle(tasks)
+            if index == 0:
+                diagnostic = captured.get(_SIDENAV_HEADER_QUERY)
+                permissions = (
+                    diagnostic.get("data", {}).get("permissions", {}) if diagnostic else {}
+                )
+                blocked = {
+                    name: tuple(
+                        permission
+                        for permission in required_permissions
+                        if permissions.get(permission) is False
                     )
-                    await page.wait_for_timeout(10_000)
-                    await _settle(tasks)
-                    if index == 0:
-                        check_permissions()
-                # Scrolled pages hold no period parameter, so they are opened without the
-                # analytics window and are read by scrolling to the end of the table.
-                for scroll in settings.scroll_pages:
-                    await page.goto(
-                        f"{BASE_URL.format(app_id=settings.app_id)}{scroll.path}",
-                        wait_until="domcontentloaded",
-                        timeout=60_000,
-                    )
-                    await page.wait_for_timeout(10_000)
-                    await _settle(tasks)
-                    await _drain(page, scroll, scrolled, tasks)
-                await _settle(tasks)
-            finally:
-                await context.close()
-                await playwright.stop()
+                    for name, required_permissions in settings.operation_permissions.items()
+                    if name in settings.required_operations
+                }
+                blocked = {name: values for name, values in blocked.items() if values}
+                if blocked:
+                    raise CollectionPermissionError(blocked)
+        # Scrolled pages hold no period parameter, so they are opened without the
+        # analytics window and are read by scrolling to the end of the table.
+        for scroll in settings.scroll_pages:
+            await page.goto(
+                f"{BASE_URL.format(app_id=settings.app_id)}{scroll.path}",
+                wait_until="domcontentloaded",
+                timeout=60_000,
+            )
+            await page.wait_for_timeout(10_000)
+            _check_meta_sign_in(page.url)
+            await _settle(tasks)
+            await _drain(page, scroll, scrolled, tasks)
+        await _settle(tasks)
 
     for name, entry in scrolled.items():
         rows = sorted(entry["rows"].values(), key=lambda row: row.get("date") or 0, reverse=True)
@@ -729,7 +771,7 @@ async def _collect(
             # a silently short list would read as "these are all the reviews".
             "data": {
                 "rows": rows,
-                "truncated": entry["has_next_page"] or entry.get("failed", False),
+                "truncated": entry["has_next_page"],
                 "response_count": entry["responses"],
             },
             "errors": None,
@@ -862,7 +904,6 @@ def status(settings: Settings | None = None) -> dict[str, Any]:
     payload = json.loads(latest.read_text(encoding="utf-8")) if latest else None
     return {
         "app_id": settings.app_id,
-        "browser_company": settings.browser_company,
         "scrolled_row_counts": scrolled_row_counts(payload),
         "authenticated_profile_present": bool(
             settings.profile_dir and settings.profile_dir.exists()
